@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -uo pipefail
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
 ok="✅"; warn="⚠️"; bad="❌"; info="ℹ️"
@@ -53,13 +53,13 @@ thermal_check() {
     local raw=$(cat "$zone/temp" 2>/dev/null || echo "-99999")
     local temp=$((raw / 1000))
     if [ "$temp" -lt -20 ] || [ "$temp" -gt 120 ]; then
-      fail "$name = ${temp}°C (FAULTY)"; ((faults++))
+      fail "$name = ${temp}°C (FAULTY)"; faults=$((faults + 1))
     elif [ "$temp" -gt 70 ]; then
-      warn "$name = ${temp}°C (HOT)"; ((hot++))
+      warn "$name = ${temp}°C (HOT)"; hot=$((hot + 1))
     elif [ "$temp" -lt 0 ]; then
-      fail "$name = ${temp}°C (UNUSABLE)"; ((faults++))
+      fail "$name = ${temp}°C (UNUSABLE)"; faults=$((faults + 1))
     else
-      ((ok_count++))
+      ok_count=$((ok_count + 1))
     fi
   done
   echo ""
@@ -79,8 +79,10 @@ memory_check() {
   local cma_free=$(awk '/CmaFree/{print $2}' /proc/meminfo)
 
   local total_mb=$((total / 1024)); local avail_mb=$((avail / 1024))
-  local swap_used=""; local swap_pct=""
-  [ $swap_total -gt 0 ] && swap_used=$(( (swap_total - swap_free) / 1024 )) && swap_pct=$(( swap_used * 100 / swap_total ))
+  local swap_used_kb=$(( swap_total - swap_free ))
+  local swap_used_mb=$(( swap_used_kb / 1024 ))
+  local swap_pct=""
+  [ $swap_total -gt 0 ] && swap_pct=$(( swap_used_kb * 100 / swap_total ))
 
   echo -e "  RAM: ${total_mb}MB total, ${avail_mb}MB available"
   if [ $avail_mb -gt 2000 ]; then pass "RAM healthy"
@@ -88,7 +90,7 @@ memory_check() {
   else fail "RAM critically low"; fi
 
   if [ -n "$swap_pct" ]; then
-    echo -e "  Swap: ${swap_used}MB / $((swap_total / 1024))MB used (${swap_pct}%)"
+    echo -e "  Swap: ${swap_used_mb}MB / $((swap_total / 1024))MB (${swap_pct}%)"
     [ $swap_pct -gt 60 ] && fail "Swap high — memory pressure" || pass "Swap OK"
   fi
 
@@ -116,7 +118,7 @@ storage_check() {
 # ─── BOOT ───
 boot_check() {
   section "BOOT ANALYSIS"
-  local app_count=$(pm list packages 2>/dev/null | wc -l) || app_count=0
+  local app_count=$(timeout 5 pm list packages 2>/dev/null | wc -l) || app_count=0
   local sys_apps=$(ls /system/app/ 2>/dev/null | wc -l) || sys_apps=0
   local priv_apps=$(ls /system/priv-app/ 2>/dev/null | wc -l) || priv_apps=0
   local dex2oat=$(getprop dalvik.vm.dex2oat64.enabled 2>/dev/null || echo "unknown")
@@ -134,14 +136,14 @@ boot_check() {
 # ─── APPS ───
 apps_check() {
   section "INSTALLED APPS"
-  local user=$(pm list packages -3 2>/dev/null | wc -l) || user=0
+  local user=$(timeout 5 pm list packages -3 2>/dev/null | wc -l) || user=0
   local sys=$(ls /system/app/ 2>/dev/null | wc -l) || sys=0
   local priv=$(ls /system/priv-app/ 2>/dev/null | wc -l) || priv=0
   echo -e "  Total: $((user + sys + priv))"
   echo -e "  User: $user | System: $sys | Privileged: $priv"
   echo ""
   echo -e "  ${YELLOW}User apps:${NC}"
-  pm list packages -3 2>/dev/null | sed 's/package://' | while read p; do echo "    $p"; done
+  timeout 5 pm list packages -3 2>/dev/null | sed 's/package://' | while read p; do echo "    $p"; done || true
 }
 
 # ─── NETWORK ───
@@ -165,7 +167,7 @@ camera_check() {
     if [[ "$t" == *camera* ]]; then
       local temp=$(cat "$z/temp" 2>/dev/null)
       echo -e "  ${t}: $((temp / 1000))°C"
-      ((found++))
+      found=$((found + 1))
     fi
   done
   [ $found -eq 0 ] && echo -e "  No camera thermal data"
@@ -197,7 +199,7 @@ cleanup_check() {
   local found=0
   for dir in /root/.gradle/caches /root/.npm /data/data/com.termux/cache; do
     local s=$(du -sh "$dir" 2>/dev/null | awk '{print $1}')
-    [ -n "$s" ] && echo -e "  ${s}B — $dir" && ((found++))
+    [ -n "$s" ] && echo -e "  ${s}B — $dir" && found=$((found + 1))
   done
   [ $found -eq 0 ] && pass "Nothing to clean"
 }
@@ -210,27 +212,28 @@ health_score() {
   local faulty=0
   while IFS= read -r z; do
     local t=$(cat "$z/temp" 2>/dev/null || echo "0")
-    [ "$t" -lt -20000 ] || [ "$t" -gt 120000 ] && ((faulty++))
+    [ "$t" -lt -20000 ] || [ "$t" -gt 120000 ] && faulty=$((faulty + 1))
   done < <(find /sys/class/thermal -maxdepth 1 -name "thermal_zone*" 2>/dev/null || true)
-  [ $faulty -gt 0 ] && score=$((score - faulty * 10))
+  [ $faulty -gt 0 ] && score=$((score - faulty * 5))
 
   local avail=$(awk '/MemAvailable/{print $2}' /proc/meminfo 2>/dev/null || echo "0")
-  [ "$avail" -lt 1000000 ] && score=$((score - 15))
-  [ "$avail" -lt 2000000 ] && score=$((score - 5))
+  [ "$avail" -lt 500000 ] && score=$((score - 15))
+  [ "$avail" -lt 1000000 ] && score=$((score - 10))
 
   local cma=$(awk '/CmaFree/{print $2}' /proc/meminfo 2>/dev/null || echo "999999")
-  [ "$cma" -lt 50000 ] && score=$((score - 15))
+  [ "$cma" -lt 30000 ] && score=$((score - 10))
 
-  local app_count=$(pm list packages 2>/dev/null | wc -l)
-  [ "$app_count" -gt 300 ] && score=$((score - 10))
+  local app_count=$(timeout 5 pm list packages 2>/dev/null | wc -l) || app_count=0
+  [ "$app_count" -gt 350 ] && score=$((score - 10))
+  [ "$app_count" -gt 300 ] && score=$((score - 5))
 
   local patch=$(getprop ro.build.version.security_patch 2>/dev/null || echo "unknown")
   [ -n "$patch" ] && [ "$patch" \< "2024-01-01" ] && score=$((score - 10))
 
   [ $score -lt 0 ] && score=0
   echo ""
-  if [ $score -ge 80 ]; then echo -e "  ${GREEN}Score: ${score}/100 — Good${NC}"
-  elif [ $score -ge 50 ]; then echo -e "  ${YELLOW}Score: ${score}/100 — Fair${NC}"
+  if [ $score -ge 70 ]; then echo -e "  ${GREEN}Score: ${score}/100 — Good${NC}"
+  elif [ $score -ge 40 ]; then echo -e "  ${YELLOW}Score: ${score}/100 — Fair${NC}"
   else echo -e "  ${RED}Score: ${score}/100 — Poor${NC}"; fi
   echo ""
 }
