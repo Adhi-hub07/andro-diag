@@ -31,8 +31,8 @@ usage() {
   exit 0
 }
 
-[ $# -eq 0 ] && MODE="all" || MODE="$1"
-[ "$1" = "-h" ] || [ "$1" = "--help" ] && usage
+MODE="${1:-all}"
+[ "$MODE" = "-h" ] || [ "$MODE" = "--help" ] && usage
 
 section() { echo -e "\n${CYAN}═══════════════════════════════════════${NC}"; echo -e "${CYAN}  $1${NC}"; echo -e "${CYAN}═══════════════════════════════════════${NC}"; }
 pass() { echo -e "  ${GREEN}${ok}${NC} $1"; }
@@ -43,30 +43,34 @@ info() { echo -e "  ${info} $1"; }
 # ─── THERMAL ───
 thermal_check() {
   section "THERMAL SENSORS"
-  local faults=0
-  while IFS= read -r zone; do
-    local name=$(cat "$zone/type" 2>/dev/null)
+  local zones=()
+  while IFS= read -r z; do zones+=("$z"); done < <(find /sys/class/thermal -maxdepth 1 -name "thermal_zone*" 2>/dev/null || true)
+  [ ${#zones[@]} -eq 0 ] && { fail "No thermal data (run in Termux on Android)"; return; }
+
+  local faults=0 hot=0 ok_count=0
+  for zone in "${zones[@]}"; do
+    local name=$(cat "$zone/type" 2>/dev/null || echo "unknown")
     local raw=$(cat "$zone/temp" 2>/dev/null || echo "-99999")
     local temp=$((raw / 1000))
     if [ "$temp" -lt -20 ] || [ "$temp" -gt 120 ]; then
-      fail "$name = ${temp}°C (FAULTY)"
-      ((faults++))
+      fail "$name = ${temp}°C (FAULTY)"; ((faults++))
     elif [ "$temp" -gt 70 ]; then
-      warn "$name = ${temp}°C (HOT)"
+      warn "$name = ${temp}°C (HOT)"; ((hot++))
     elif [ "$temp" -lt 0 ]; then
-      fail "$name = ${temp}°C (UNUSABLE)"
-      ((faults++))
+      fail "$name = ${temp}°C (UNUSABLE)"; ((faults++))
     else
-      pass "$name = ${temp}°C"
+      ((ok_count++))
     fi
-  done < <(find /sys/class/thermal -maxdepth 1 -name "thermal_zone*" 2>/dev/null)
-  [ $faults -gt 0 ] && fail "$faults sensor(s) faulty" || pass "All sensors OK"
-  return $faults
+  done
+  echo ""
+  echo "  Sensors: ${ok_count} OK, ${hot} hot, ${faults} faulty"
+  [ $faults -gt 0 ] && fail "$faults sensor(s) faulty — service center if persistent" || pass "All sensors OK"
 }
 
 # ─── MEMORY ───
 memory_check() {
   section "MEMORY"
+  [ ! -f /proc/meminfo ] && { fail "No /proc/meminfo"; return; }
   local total=$(awk '/MemTotal/{print $2}' /proc/meminfo)
   local avail=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
   local swap_total=$(awk '/SwapTotal/{print $2}' /proc/meminfo)
@@ -75,17 +79,17 @@ memory_check() {
   local cma_free=$(awk '/CmaFree/{print $2}' /proc/meminfo)
 
   local total_mb=$((total / 1024)); local avail_mb=$((avail / 1024))
-  local swap_used=$(( (swap_total - swap_free) / 1024 )); local swap_total_mb=$((swap_total / 1024))
+  local swap_used=""; local swap_pct=""
+  [ $swap_total -gt 0 ] && swap_used=$(( (swap_total - swap_free) / 1024 )) && swap_pct=$(( swap_used * 100 / swap_total ))
 
   echo -e "  RAM: ${total_mb}MB total, ${avail_mb}MB available"
   if [ $avail_mb -gt 2000 ]; then pass "RAM healthy"
   elif [ $avail_mb -gt 1000 ]; then warn "RAM moderate"
   else fail "RAM critically low"; fi
 
-  if [ $swap_total_mb -gt 0 ]; then
-    local swap_pct=$(( swap_used * 100 / swap_total_mb ))
-    echo -e "  Swap: ${swap_used}MB / ${swap_total_mb}MB used (${swap_pct}%)"
-    [ $swap_pct -gt 60 ] && fail "Swap usage high" || pass "Swap OK"
+  if [ -n "$swap_pct" ]; then
+    echo -e "  Swap: ${swap_used}MB / $((swap_total / 1024))MB used (${swap_pct}%)"
+    [ $swap_pct -gt 60 ] && fail "Swap high — memory pressure" || pass "Swap OK"
   fi
 
   if [ $cma_total -gt 0 ]; then
@@ -100,89 +104,102 @@ memory_check() {
 storage_check() {
   section "STORAGE"
   for mount in "/" "/odm" "/vendor" "/system"; do
-    local data=$(df -h "$mount" 2>/dev/null | awk 'NR==2{print $2,$3,$4,$5}')
-    [ -n "$data" ] && echo -e "  $mount: $data"
+    local data=$(df -h "$mount" 2>/dev/null | awk 'NR==2{print "  " $6 ": " $3 " used / " $2 " (" $5 ")"}')
+    [ -n "$data" ] && echo -e "$data"
   done
   local odm_pct=$(df /odm 2>/dev/null | awk 'NR==2{print $5}' | tr -d '%')
-  [ -n "$odm_pct" ] && [ "$odm_pct" -gt 90 ] && fail "ODM ${odm_pct}% full — OTA risk" || pass "ODM OK"
+  [ -n "$odm_pct" ] && [ "$odm_pct" -gt 90 ] && fail "ODM ${odm_pct}% full — OTA may fail"
   local sys_pct=$(df /system 2>/dev/null | awk 'NR==2{print $5}' | tr -d '%')
-  [ -n "$sys_pct" ] && [ "$sys_pct" -gt 90 ] && fail "System ${sys_pct}% full" || pass "System OK"
+  [ -n "$sys_pct" ] && [ "$sys_pct" -gt 90 ] && fail "System ${sys_pct}% full"
 }
 
 # ─── BOOT ───
 boot_check() {
   section "BOOT ANALYSIS"
-  local app_count=$(pm list packages 2>/dev/null | wc -l)
-  local sys_apps=$(ls /system/app/ 2>/dev/null | wc -l)
-  local priv_apps=$(ls /system/priv-app/ 2>/dev/null | wc -l)
-  local dex2oat=$(getprop dalvik.vm.dex2oat64.enabled 2>/dev/null)
-  local dexopt_first=$(getprop pm.dexopt.first-boot 2>/dev/null)
-  local crypto=$(getprop ro.crypto.state 2>/dev/null)
+  local app_count=$(pm list packages 2>/dev/null | wc -l) || app_count=0
+  local sys_apps=$(ls /system/app/ 2>/dev/null | wc -l) || sys_apps=0
+  local priv_apps=$(ls /system/priv-app/ 2>/dev/null | wc -l) || priv_apps=0
+  local dex2oat=$(getprop dalvik.vm.dex2oat64.enabled 2>/dev/null || echo "unknown")
+  local dexopt_first=$(getprop pm.dexopt.first-boot 2>/dev/null || echo "unknown")
+  local crypto=$(getprop ro.crypto.state 2>/dev/null || echo "unknown")
 
   echo -e "  Apps: ${app_count} total (${sys_apps} system + ${priv_apps} privileged)"
-  [ "$app_count" -gt 300 ] && fail "${app_count} apps — every app verified at boot slows down" || pass "App count OK"
-  echo -e "  dex2oat64: ${dex2oat:-unknown}"
-  echo -e "  dexopt first-boot: ${dexopt_first:-unknown}"
-  echo -e "  Encryption: ${crypto:-unknown}"
-  [ "$crypto" = "encrypted" ] && info "Encrypted storage adds 10-30s to boot"
+  [ "$app_count" -gt 300 ] && fail "${app_count} apps — slows boot" || pass "App count OK"
+  echo -e "  dex2oat64: ${dex2oat}"
+  echo -e "  dexopt: ${dexopt_first}"
+  echo -e "  Encryption: ${crypto}"
+  [ "$crypto" = "encrypted" ] && info "Encryption adds 10-30s to boot"
 }
 
 # ─── APPS ───
 apps_check() {
   section "INSTALLED APPS"
+  local user=$(pm list packages -3 2>/dev/null | wc -l) || user=0
+  local sys=$(ls /system/app/ 2>/dev/null | wc -l) || sys=0
+  local priv=$(ls /system/priv-app/ 2>/dev/null | wc -l) || priv=0
+  echo -e "  Total: $((user + sys + priv))"
+  echo -e "  User: $user | System: $sys | Privileged: $priv"
+  echo ""
   echo -e "  ${YELLOW}User apps:${NC}"
   pm list packages -3 2>/dev/null | sed 's/package://' | while read p; do echo "    $p"; done
-  echo -e "\n  ${YELLOW}System apps: ${sys_count}$(ls /system/app/ 2>/dev/null | wc -l)${NC}"
-  echo -e "  ${YELLOW}Privileged: $(ls /system/priv-app/ 2>/dev/null | wc -l)${NC}"
 }
 
 # ─── NETWORK ───
 network_check() {
   section "NETWORK"
   for iface in lo rmnet_data0 rmnet_data1 wlan0; do
-    local state=$(cat /sys/class/net/$iface/operstate 2>/dev/null)
+    local state=$(cat /sys/class/net/$iface/operstate 2>/dev/null || true)
     [ -n "$state" ] && echo -e "  $iface: $state"
   done
-  local dns=$(getprop net.dns1 2>/dev/null || getprop net.rmnet_data0.dns1 2>/dev/null)
+  local dns=$(getprop net.dns1 2>/dev/null || getprop net.rmnet_data0.dns1 2>/dev/null || echo "")
   [ -n "$dns" ] && echo -e "  DNS: $dns"
 }
 
 # ─── CAMERA ───
 camera_check() {
   section "CAMERA"
+  local found=0
   for z in /sys/class/thermal/thermal_zone*/; do
+    [ ! -f "$z/type" ] && continue
     local t=$(cat "$z/type" 2>/dev/null)
-    [[ "$t" == *camera* ]] && echo -e "  ${t}: $(cat "$z/temp" 2>/dev/null)"
+    if [[ "$t" == *camera* ]]; then
+      local temp=$(cat "$z/temp" 2>/dev/null)
+      echo -e "  ${t}: $((temp / 1000))°C"
+      ((found++))
+    fi
   done
+  [ $found -eq 0 ] && echo -e "  No camera thermal data"
+  memory_check | grep CMA || true
 }
 
 # ─── SECURITY ───
 security_check() {
   section "SECURITY"
-  local patch=$(getprop ro.build.version.security_patch 2>/dev/null)
-  local bootlock=$(getprop ro.boot.flash.locked 2>/dev/null)
-  local verity=$(getprop ro.boot.veritymode 2>/dev/null)
-  local vbmeta=$(getprop ro.boot.vbmeta.device_state 2>/dev/null)
-  local su_path=$(which su 2>/dev/null)
-  local magisk=$(ls /data/adb/magisk/ 2>/dev/null)
+  local patch=$(getprop ro.build.version.security_patch 2>/dev/null || echo "unknown")
+  local bootlock=$(getprop ro.boot.flash.locked 2>/dev/null || echo "unknown")
+  local verity=$(getprop ro.boot.veritymode 2>/dev/null || echo "unknown")
+  local vbmeta=$(getprop ro.boot.vbmeta.device_state 2>/dev/null || echo "unknown")
+  local su_path=$(which su 2>/dev/null || true)
+  local magisk=$(ls /data/adb/magisk/ 2>/dev/null || true)
 
-  echo -e "  Security patch: ${patch:-unknown}"
-  echo -e "  Bootloader: ${bootlock:-unknown}"
-  echo -e "  Verity: ${verity:-unknown}"
-  echo -e "  VBMeta: ${vbmeta:-unknown}"
-  echo -e "  Root: ${su_path:+Present at $su_path}${su_path:-None}"
-  echo -e "  Magisk: ${magisk:+Present}${magisk:-Not found}"
+  echo -e "  Security patch: ${patch}"
+  echo -e "  Bootloader: ${bootlock}"
+  echo -e "  Verity: ${verity}"
+  echo -e "  VBMeta: ${vbmeta}"
+  if [ -n "$su_path" ]; then echo -e "  Root: Present at ${su_path}"
+  else echo -e "  Root: Not found"; fi
+  [ -n "$magisk" ] && echo -e "  Magisk: Present" || echo -e "  Magisk: Not found"
 }
 
 # ─── CLEANUP ───
 cleanup_check() {
   section "CLEANUP SUGGESTIONS"
-  local total=0
+  local found=0
   for dir in /root/.gradle/caches /root/.npm /data/data/com.termux/cache; do
     local s=$(du -sh "$dir" 2>/dev/null | awk '{print $1}')
-    [ -n "$s" ] && echo -e "  ${s}B — $dir" && total=$((total+1))
+    [ -n "$s" ] && echo -e "  ${s}B — $dir" && ((found++))
   done
-  [ $total -eq 0 ] && pass "Nothing to clean"
+  [ $found -eq 0 ] && pass "Nothing to clean"
 }
 
 # ─── SCORE ───
@@ -190,38 +207,39 @@ health_score() {
   section "DEVICE HEALTH SCORE"
   local score=100
 
-  local faulty=$(find /sys/class/thermal -maxdepth 1 -name "thermal_zone*" 2>/dev/null | while read z; do
+  local faulty=0
+  while IFS= read -r z; do
     local t=$(cat "$z/temp" 2>/dev/null || echo "0")
-    [ "$t" -lt -20000 ] || [ "$t" -gt 120000 ] && echo "1"
-  done | wc -l)
+    [ "$t" -lt -20000 ] || [ "$t" -gt 120000 ] && ((faulty++))
+  done < <(find /sys/class/thermal -maxdepth 1 -name "thermal_zone*" 2>/dev/null || true)
   [ $faulty -gt 0 ] && score=$((score - faulty * 10))
 
-  local avail=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
+  local avail=$(awk '/MemAvailable/{print $2}' /proc/meminfo 2>/dev/null || echo "0")
   [ "$avail" -lt 1000000 ] && score=$((score - 15))
   [ "$avail" -lt 2000000 ] && score=$((score - 5))
 
-  local cma=$(awk '/CmaFree/{print $2}' /proc/meminfo)
+  local cma=$(awk '/CmaFree/{print $2}' /proc/meminfo 2>/dev/null || echo "999999")
   [ "$cma" -lt 50000 ] && score=$((score - 15))
 
   local app_count=$(pm list packages 2>/dev/null | wc -l)
   [ "$app_count" -gt 300 ] && score=$((score - 10))
 
-  local patch=$(getprop ro.build.version.security_patch 2>/dev/null)
+  local patch=$(getprop ro.build.version.security_patch 2>/dev/null || echo "unknown")
   [ -n "$patch" ] && [ "$patch" \< "2024-01-01" ] && score=$((score - 10))
 
   [ $score -lt 0 ] && score=0
-  echo -e ""
+  echo ""
   if [ $score -ge 80 ]; then echo -e "  ${GREEN}Score: ${score}/100 — Good${NC}"
   elif [ $score -ge 50 ]; then echo -e "  ${YELLOW}Score: ${score}/100 — Fair${NC}"
   else echo -e "  ${RED}Score: ${score}/100 — Poor${NC}"; fi
-  echo -e ""
+  echo ""
 }
 
 # ─── MAIN ───
 case "$MODE" in
   all)
     section "ANDRO-DIAG — FULL SYSTEM REPORT"
-    echo -e "  $(date) | $(getprop ro.product.model 2>/dev/null) | Android $(getprop ro.build.version.release 2>/dev/null)"
+    echo -e "  $(date) | $(getprop ro.product.model 2>/dev/null || echo "device") | Android $(getprop ro.build.version.release 2>/dev/null || echo "?")"
     echo -e "  Kernel: $(uname -r 2>/dev/null) | Uptime: $(uptime 2>/dev/null)"
     echo -e "  Load: $(cat /proc/loadavg 2>/dev/null)"
     thermal_check || true
