@@ -43,23 +43,38 @@ $ bash andro-diag.sh all
 ══════════════════════════════════════
   THERMAL SENSORS
 ══════════════════════════════════════
-  ✅ pmi632-tz = 37°C
-  ❌ skin-therm-adc = 100°C (FAULTY)
-  ❌ conn-therm-adc = -40°C (UNUSABLE)
-  ✅ cpu-1-0-usr = 64°C
-  ❌ 4 sensor(s) faulty
+  ⚠️ skin-therm-adc = 100°C (HOT)
+  ❌ camera-ftherm-adc = -40°C (FAULTY)
+  ❌ conn-therm-adc = -40°C (FAULTY)
+
+  Sensors: 58 OK, 1 hot, 2 faulty
+  ❌ 2 sensor(s) faulty — service center
 
 ══════════════════════════════════════
   MEMORY
 ══════════════════════════════════════
-  RAM: 7649MB total, 3102MB available ✅
-  Swap: 2192MB / 4194MB used (52%) ⚠️
-  CMA: 1MB free / 229MB (99% used) ❌
+  RAM: 7650MB total, 3389MB available ✅
+  Swap: 2103MB / 4095MB (51%) ✅
+  CMA: 39MB free / 224MB (82% used) ✅
+
+══════════════════════════════════════
+  STORAGE
+══════════════════════════════════════
+  /: 59G used / 110G (54%)
+  /odm: 4.9G used / 5.4G (92%) ❌
+  /system: 4.9G used / 5.4G (92%) ❌
+
+══════════════════════════════════════
+  BOOT ANALYSIS
+══════════════════════════════════════
+  Apps: 332 total (130 system + 58 privileged)
+  ❌ 332 apps — slows boot
+  Encryption: encrypted ⏱️
 
 ══════════════════════════════════════
   DEVICE HEALTH SCORE
 ══════════════════════════════════════
-  Score: 35/100 — Poor
+  Score: 70/100 — Good
 ```
 
 ### Score only
@@ -69,7 +84,7 @@ $ bash andro-diag.sh score
 ══════════════════════════════════════
   DEVICE HEALTH SCORE
 ══════════════════════════════════════
-  Score: 35/100 — Poor
+  Score: 70/100 — Good
 ```
 
 ### Thermal only
@@ -79,11 +94,11 @@ $ bash andro-diag.sh thermal
 ══════════════════════════════════════
   THERMAL SENSORS
 ══════════════════════════════════════
-  ✅ pmi632-tz = 37°C
-  ✅ pm6125-tz = 37°C
-  ❌ skin-therm-adc = 100°C
-  ❌ conn-therm-adc = -40°C
-  ✅ cpu-1-0-usr = 64°C
+  ❌ camera-ftherm-adc = -40°C (FAULTY)
+  ❌ conn-therm-adc = -40°C (FAULTY)
+
+  Sensors: 60 OK, 0 hot, 2 faulty
+  ❌ 2 sensor(s) faulty — service center
 ```
 
 ---
@@ -119,13 +134,18 @@ bash andro-diag.sh all
 
 ## 🏥 Scoring Logic
 
+Start at **100**, then:
+
 | Penalty | Reason |
 |---|---|
-| -10 per faulty sensor | Dead temperature sensor |
-| -15 | CMA < 50MB free (camera will fail) |
-| -15 | Available RAM < 1GB |
-| -10 | > 300 apps installed |
+| -5 per faulty sensor | Dead temperature sensor |
+| -10 | CMA < 30MB free (camera may fail) |
+| -10 | Available RAM < 1GB |
+| -5 | > 300 apps installed |
+| -10 | > 350 apps installed |
 | -10 | Security patch older than 2024 |
+
+**Ranges**: 70+ Good | 40-69 Fair | <40 Poor
 
 ---
 
